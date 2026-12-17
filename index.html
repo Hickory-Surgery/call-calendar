@@ -2596,18 +2596,24 @@
       setTimeout(() => t.remove(), 3000);
     }
 
-    async function fetchAssignments() {
-      // Load a rolling window: 6 months back through 14 months forward from today.
-      const s = new Date(today.getFullYear(), today.getMonth() - 6, 1);
-      const e = new Date(today.getFullYear(), today.getMonth() + 15, 0);
-      assignmentsStart = isoFromParts(s.getFullYear(), s.getMonth(), s.getDate());
-      assignmentsEnd   = isoFromParts(e.getFullYear(), e.getMonth(), e.getDate());
-      data = {};
-      await loadAssignmentRange(assignmentsStart, assignmentsEnd);
+    // keepRange: re-fetch the range already loaded (incl. months added by ensureMonthLoaded)
+    // instead of recomputing the rolling window. Results are built aside and swapped in only
+    // on success, so a refresh never blanks the calendar or replaces good data with a partial load.
+    async function fetchAssignments(keepRange = false) {
+      if (!(keepRange && assignmentsStart)) {
+        // Load a rolling window: 6 months back through 14 months forward from today.
+        const s = new Date(today.getFullYear(), today.getMonth() - 6, 1);
+        const e = new Date(today.getFullYear(), today.getMonth() + 15, 0);
+        assignmentsStart = isoFromParts(s.getFullYear(), s.getMonth(), s.getDate());
+        assignmentsEnd   = isoFromParts(e.getFullYear(), e.getMonth(), e.getDate());
+      }
+      const fresh = {};
+      if (await loadAssignmentRange(assignmentsStart, assignmentsEnd, fresh)) data = fresh;
     }
 
-    // Fetch assignments within [startISO, endISO] and merge into `data` (does not clear existing entries).
-    async function loadAssignmentRange(startISO, endISO) {
+    // Fetch assignments within [startISO, endISO] and merge into `target` (default: `data`; does not
+    // clear existing entries). Returns true on success, false if a page failed to load.
+    async function loadAssignmentRange(startISO, endISO, target = data) {
       const PAGE = 1000;
       for (let offset = 0; ; offset += PAGE) {
         const { data: rows, error } = await sb.from('assignments')
@@ -2615,7 +2621,7 @@
           .gte('date', startISO)
           .lte('date', endISO)
           .range(offset, offset + PAGE - 1);
-        if (error) { console.error('fetchAssignments error:', error); return; }
+        if (error) { console.error('fetchAssignments error:', error); return false; }
         for (const row of rows ?? []) {
           const staffRow = staffById[row.person_id];
           if (!staffRow) {
@@ -2623,7 +2629,7 @@
             continue;
           }
           const { y, m, d } = isoToDateParts(row.date);
-          data[cellKey(y, m, d, staffRow.short_name)] = {
+          target[cellKey(y, m, d, staffRow.short_name)] = {
             am: row.am, pm: row.pm,
             oncall_am: row.oncall_am, oncall_pm: row.oncall_pm,
             exception: row.exception,
@@ -2631,6 +2637,7 @@
         }
         if ((rows?.length ?? 0) < PAGE) break;
       }
+      return true;
     }
 
     // Fetch assignments for month (y, m) if it falls outside the currently loaded range.
@@ -2645,7 +2652,7 @@
     }
 
     async function fetchDailyCoverage() {
-      dailyCoverage = {};
+      const fresh = {}; // swapped in only after every page loads (see fetchAssignments)
       const PAGE = 1000;
       for (let offset = 0; ; offset += PAGE) {
         const { data: rows, error } = await sb.from('daily_coverage')
@@ -2653,7 +2660,7 @@
           .range(offset, offset + PAGE - 1);
         if (error) { console.error('fetchDailyCoverage error:', error); return; }
         for (const row of rows ?? []) {
-          dailyCoverage[row.date] = {
+          fresh[row.date] = {
             dayCall:        row.day_call_id       ? (staffById[row.day_call_id]?.short_name       ?? '') : null,
             bari:           row.bari_id           ? (staffById[row.bari_id]?.short_name           ?? '') : null,
             bariClass:      row.bari_class_id     ? (staffById[row.bari_class_id]?.short_name     ?? '') : null,
@@ -2664,6 +2671,7 @@
         }
         if ((rows?.length ?? 0) < PAGE) break;
       }
+      dailyCoverage = fresh;
     }
 
     let pendingRows = [];
@@ -2911,8 +2919,18 @@
       renderUsersList();
     });
 
+    // Live updates are only for people who can edit (real role, not the admin "view as" preview),
+    // and only while the tab is visible — each open subscription keeps Supabase's Realtime
+    // service and its database connections running. Everyone else gets a re-fetch on return
+    // to the tab (see the visibilitychange handler).
+    function teardownRealtime() {
+      if (realtimeChannel) { sb.removeChannel(realtimeChannel); realtimeChannel = null; }
+    }
+
     function setupRealtimeSubscriptions() {
-      if (realtimeChannel) sb.removeChannel(realtimeChannel);
+      teardownRealtime();
+      if (currentRole !== 'scheduler' && currentRole !== 'admin') return;
+      if (document.visibilityState === 'hidden') return; // subscribes when the tab becomes visible
       realtimeChannel = sb.channel('db-changes')
         .on('postgres_changes', { event: '*', schema: 'public', table: 'assignments' }, payload => {
           const { eventType, new: n, old: o } = payload;
@@ -6097,8 +6115,34 @@
       // Catch transitions missed while tab was hidden or computer slept:
       // - date change (midnight): re-render calendar and update summary
       // - 7am ET crossing: updateDaySummary() handles it via callDate()
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState !== 'visible') return;
+      // Tabs hidden longer than HIDDEN_GRACE_MS drop their Realtime subscription; on return
+      // every role re-fetches (editors also resubscribe first so nothing is missed in between).
+      const HIDDEN_GRACE_MS = 60 * 1000;
+      let hiddenAt = null;
+      let hiddenTimer = null;
+      let refreshing = false;
+      document.addEventListener('visibilitychange', async () => {
+        if (document.visibilityState !== 'visible') {
+          hiddenAt = Date.now();
+          clearTimeout(hiddenTimer);
+          hiddenTimer = setTimeout(teardownRealtime, HIDDEN_GRACE_MS);
+          return;
+        }
+        clearTimeout(hiddenTimer);
+        const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
+        hiddenAt = null;
+        if (awayMs >= HIDDEN_GRACE_MS && !refreshing && Object.keys(staffById).length) {
+          refreshing = true;
+          try {
+            if (!realtimeChannel) setupRealtimeSubscriptions();
+            await Promise.all([fetchAssignments(true), fetchDailyCoverage()]);
+            render();
+          } finally {
+            refreshing = false;
+          }
+        } else if (!realtimeChannel) {
+          setupRealtimeSubscriptions(); // e.g. tab was opened in the background, so the initial setup skipped subscribing
+        }
         const now = new Date();
         if (now.getDate() !== today.getDate() || now.getMonth() !== today.getMonth() || now.getFullYear() !== today.getFullYear()) {
           today = now;
